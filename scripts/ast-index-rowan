@@ -1,0 +1,544 @@
+#!/usr/bin/env python3
+"""ast-index-rowan — локальный символьный индекс проекта Rowan.
+
+Аналог ast-index с VM Axiom: индексирует PHP/JS/SQL/Markdown, хранит
+символы и строки файлов в SQLite и отвечает на запросы без сканирования дерева.
+
+Команды:
+  build                 перестроить индекс (инкрементально, по sha1 файла)
+  search <query>        поиск символов/файлов по имени
+  outline <file>        структура файла (символы по строкам)
+  refs <symbol>         все упоминания символа (файл:строка)
+  usages <symbol>       упоминания символа, кроме определения
+  docs <query>          поиск по markdown-документам
+  status                состояние индекса
+
+Глобальные флаги: --json, --root <path>, --db <path>.
+Переменные окружения: ROWAN_ROOT, ROWAN_INDEX_DB.
+Конфиг-файл (KEY=VALUE): /etc/axiom-rowan.env, затем
+$XDG_CONFIG_HOME/axiom/rowan.env (или ~/.config/axiom/rowan.env);
+переменные окружения и флаги имеют приоритет над файлом.
+
+Если --root/ROWAN_ROOT не заданы, корень проекта определяется
+автоматически: поиск вверх от текущего каталога папки, где есть `Rowan` и `mod`.
+База по умолчанию: $XDG_STATE_HOME/axiom/rowan-index.db
+(или ~/.local/state/axiom/rowan-index.db).
+"""
+
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+
+SKIP_DIRS = {
+    ".git", "node_modules", "vendor", "target", ".idea", ".vscode",
+    "cache", "tmp", "logs", "dist", "build", "out", ".cache",
+}
+LANG_BY_EXT = {
+    ".php": "php", ".phtml": "php", ".inc": "php",
+    ".js": "js", ".mjs": "js", ".cjs": "js", ".ts": "js", ".mts": "js", ".cts": "js",
+    ".sql": "sql", ".md": "md",
+}
+MAX_FILE_BYTES = 3 * 1024 * 1024
+
+
+def parse_args(argv):
+    opts = {"json": False}
+    rest = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--json":
+            opts["json"] = True
+        elif a in ("--root", "--db") and i + 1 < len(argv):
+            opts[a[2:]] = argv[i + 1]
+            i += 1
+        elif a in ("-h", "--help"):
+            opts["help"] = True
+        else:
+            rest.append(a)
+        i += 1
+    opts["cmd"] = rest[0] if rest else "help"
+    opts["args"] = rest[1:]
+    return opts
+
+
+def load_env_config():
+    xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    candidates = ["/etc/axiom-rowan.env", os.path.join(xdg, "axiom", "rowan.env")]
+    for path in candidates:
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                for raw in fh:
+                    line = raw.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    key, val = line.split("=", 1)
+                    key = key.strip()
+                    val = val.strip().strip('"').strip("'")
+                    if key.startswith("export "):
+                        key = key[len("export "):].strip()
+                    if key in ("ROWAN_ROOT", "ROWAN_INDEX_DB", "XDG_STATE_HOME", "XDG_CONFIG_HOME"):
+                        os.environ.setdefault(key, val)
+        except OSError:
+            continue
+
+
+def guess_root():
+    cur = os.path.abspath(os.getcwd())
+    while True:
+        if os.path.isdir(os.path.join(cur, "Rowan")) and os.path.isdir(os.path.join(cur, "mod")):
+            return cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return None
+        cur = parent
+
+
+def root_dir(opts):
+    value = opts.get("root") or os.environ.get("ROWAN_ROOT") or guess_root()
+    if not value:
+        sys.exit("ast-index-rowan: не задан корень проекта — укажите --root <path> или "
+                 "ROWAN_ROOT (или запустите команду из корня проекта)")
+    return os.path.abspath(value)
+
+
+def db_path(opts):
+    value = opts.get("db") or os.environ.get("ROWAN_INDEX_DB")
+    if value:
+        return os.path.abspath(value)
+    state = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    return os.path.abspath(os.path.join(state, "axiom", "rowan-index.db"))
+
+
+def connect(path):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    conn = sqlite3.connect(path)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE IF NOT EXISTS files (
+            id INTEGER PRIMARY KEY, path TEXT UNIQUE, lang TEXT,
+            sha1 TEXT, lines INTEGER, mtime REAL
+        );
+        CREATE TABLE IF NOT EXISTS symbols (
+            id INTEGER PRIMARY KEY, file_id INTEGER NOT NULL,
+            kind TEXT, name TEXT, fqn TEXT, parent TEXT, line INTEGER, end_line INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS lines (
+            file_id INTEGER NOT NULL, line_no INTEGER NOT NULL,
+            text TEXT, PRIMARY KEY (file_id, line_no)
+        );
+        CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
+        CREATE INDEX IF NOT EXISTS idx_symbols_fqn ON symbols(fqn);
+        CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file_id, line);
+        """
+    )
+    return conn
+
+
+PHP_NS_RE = re.compile(r"^\s*namespace\s+([\w\\]+)\s*[;{]")
+PHP_TYPE_RE = re.compile(
+    r"^\s*(?:abstract\s+|final\s+|readonly\s+)*(class|interface|trait|enum)\s+(\w+)"
+)
+PHP_FUNC_RE = re.compile(
+    r"^\s*(?:(?:public|protected|private|static|abstract|final|readonly)\s+)*function\s+&?(\w+)\s*\("
+)
+PHP_DEFINE_RE = re.compile(r"\bdefine\s*\(\s*['\"]([\w\\]+)['\"]")
+PHP_CONST_RE = re.compile(r"^\s*(?:public|protected|private|static|final|\s)*const\s+([A-Za-z_]\w*)")
+
+JS_CLASS_RE = re.compile(r"^\s*(?:export\s+)?(?:default\s+)?class\s+(\w+)")
+JS_FUNC_RE = re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*(\w+)\s*\(")
+JS_VAR_FN_RE = re.compile(
+    r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*"
+    r"(?:async\s+)?(?:function\b|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)"
+)
+JS_METHOD_RE = re.compile(
+    r"^\s+(?:static\s+)?(?:async\s+)?(?:get\s+|set\s+)?([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*\{"
+)
+
+SQL_TABLE_RE = re.compile(
+    r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`\"']?([\w.]+)",
+    re.IGNORECASE,
+)
+MD_HEAD_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*$")
+
+
+def strip_php_comment(code):
+    if "//" in code:
+        before = code.split("//", 1)[0]
+        if "http:" in before or "https:" in before:
+            return code
+        code = before
+    return code
+
+
+def parse_php(lines, path, out):
+    ns = ""
+    cls = None
+    cls_depth = None
+    pending_cls = None
+    depth = 0
+    for no, raw in enumerate(lines, 1):
+        code = strip_php_comment(raw)
+        m = PHP_NS_RE.match(code)
+        if m:
+            ns = m.group(1)
+        t = PHP_TYPE_RE.match(code)
+        if t:
+            name = t.group(2)
+            fqn = f"{ns}\\{name}" if ns else name
+            out.append(("class" if t.group(1) == "class" else t.group(1), name, fqn, cls, no))
+            if "{" in code:
+                cls, cls_depth = name, depth + 1
+            else:
+                pending_cls = name
+        elif pending_cls and "{" in code:
+            cls, cls_depth = pending_cls, depth + 1
+            pending_cls = None
+        f = PHP_FUNC_RE.match(code)
+        if f:
+            name = f.group(1)
+            fqn = f"{ns}\\{cls}::{name}" if cls else (f"{ns}\\{name}" if ns else name)
+            out.append(("method" if cls else "function", name, fqn, cls, no))
+        elif cls:
+            c = PHP_CONST_RE.match(code)
+            if c:
+                name = c.group(1)
+                fqn = f"{ns}\\{cls}::{name}" if ns else f"{cls}::{name}"
+                out.append(("const", name, fqn, cls, no))
+        d = PHP_DEFINE_RE.search(code)
+        if d:
+            out.append(("const", d.group(1).split("\\")[-1], d.group(1), None, no))
+        depth += code.count("{") - code.count("}")
+        if cls_depth is not None and depth < cls_depth:
+            cls, cls_depth = None, None
+
+
+def parse_js(lines, path, out):
+    cls = None
+    cls_depth = None
+    pending_cls = None
+    depth = 0
+    for no, raw in enumerate(lines, 1):
+        code = raw.split("//", 1)[0]
+        c = JS_CLASS_RE.match(code)
+        if c:
+            name = c.group(1)
+            out.append(("class", name, name, None, no))
+            if "{" in code:
+                cls, cls_depth = name, depth + 1
+            else:
+                pending_cls = name
+        elif pending_cls and "{" in code:
+            cls, cls_depth = pending_cls, depth + 1
+            pending_cls = None
+        f = JS_FUNC_RE.match(code)
+        if f:
+            name = f.group(1)
+            out.append(("function", name, f"{cls}.{name}" if cls else name, cls, no))
+        else:
+            v = JS_VAR_FN_RE.match(code)
+            if v:
+                name = v.group(1)
+                out.append(("function", name, f"{cls}.{name}" if cls else name, cls, no))
+            elif cls:
+                m = JS_METHOD_RE.match(code)
+                if m and m.group(1) not in ("if", "for", "while", "switch", "catch", "function", "constructor"):
+                    name = m.group(1)
+                    if name != "constructor":
+                        out.append(("method", name, f"{cls}.{name}", cls, no))
+        depth += code.count("{") - code.count("}")
+        if cls_depth is not None and depth < cls_depth:
+            cls, cls_depth = None, None
+
+
+def parse_sql(lines, path, out):
+    for no, raw in enumerate(lines, 1):
+        m = SQL_TABLE_RE.match(raw)
+        if m:
+            name = m.group(1)
+            out.append(("table", name.split(".")[-1], name, None, no))
+
+
+def parse_md(lines, path, out):
+    for no, raw in enumerate(lines, 1):
+        m = MD_HEAD_RE.match(raw)
+        if m:
+            name = m.group(2).strip()
+            out.append(("heading", name[:120], name[:120], None, no))
+
+
+PARSERS = {"php": parse_php, "js": parse_js, "sql": parse_sql, "md": parse_md}
+
+
+def iter_files(root):
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".cache")]
+        for fn in filenames:
+            ext = os.path.splitext(fn)[1].lower()
+            lang = LANG_BY_EXT.get(ext)
+            if not lang:
+                continue
+            full = os.path.join(dirpath, fn)
+            try:
+                st = os.stat(full)
+            except OSError:
+                continue
+            if st.st_size > MAX_FILE_BYTES:
+                continue
+            yield os.path.relpath(full, root).replace(os.sep, "/"), lang, full, st
+
+
+def build(opts, quiet=False):
+    root = root_dir(opts)
+    dbp = db_path(opts)
+    conn = connect(dbp)
+    cur = conn.cursor()
+    known = {row[1]: (row[0], row[2], row[3]) for row in cur.execute("SELECT id, path, sha1, mtime FROM files")}
+    seen = set()
+    changed = added = removed = 0
+    for rel, lang, full, st in iter_files(root):
+        seen.add(rel)
+        try:
+            with open(full, "rb") as fh:
+                data = fh.read()
+        except OSError:
+            continue
+        sha1 = hashlib.sha1(data).hexdigest()
+        old = known.get(rel)
+        if old and old[1] == sha1:
+            continue
+        text = data.decode("utf-8", errors="replace")
+        lines = text.splitlines()
+        if old:
+            fid = old[0]
+            cur.execute(
+                "UPDATE files SET lang=?, sha1=?, lines=?, mtime=? WHERE id=?",
+                (lang, sha1, len(lines), st.st_mtime, fid),
+            )
+            cur.execute("DELETE FROM symbols WHERE file_id=?", (fid,))
+            cur.execute("DELETE FROM lines WHERE file_id=?", (fid,))
+            changed += 1
+        else:
+            cur.execute(
+                "INSERT INTO files(path, lang, sha1, lines, mtime) VALUES(?,?,?,?,?)",
+                (rel, lang, sha1, len(lines), st.st_mtime),
+            )
+            fid = cur.lastrowid
+            added += 1
+        found = []
+        PARSERS[lang](lines, rel, found)
+        cur.executemany(
+            "INSERT INTO symbols(file_id, kind, name, fqn, parent, line, end_line) VALUES(?,?,?,?,?,?,?)",
+            [(fid, k, n, fqn, parent, no, no) for (k, n, fqn, parent, no) in found],
+        )
+        cur.executemany(
+            "INSERT INTO lines(file_id, line_no, text) VALUES(?,?,?)",
+            [(fid, i, ln) for i, ln in enumerate(lines, 1)],
+        )
+    for rel, (fid, _sha, _mt) in known.items():
+        if rel not in seen:
+            cur.execute("DELETE FROM files WHERE id=?", (fid,))
+            cur.execute("DELETE FROM symbols WHERE file_id=?", (fid,))
+            cur.execute("DELETE FROM lines WHERE file_id=?", (fid,))
+            removed += 1
+    cur.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('root', ?)", (root,))
+    cur.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES('generated_at', ?)",
+        (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),),
+    )
+    conn.commit()
+    stats = {
+        "root": root,
+        "db": dbp,
+        "files": cur.execute("SELECT COUNT(*) FROM files").fetchone()[0],
+        "symbols": cur.execute("SELECT COUNT(*) FROM symbols").fetchone()[0],
+        "lines": cur.execute("SELECT COUNT(*) FROM lines").fetchone()[0],
+        "added": added,
+        "changed": changed,
+        "removed": removed,
+        "generated_at": cur.execute("SELECT value FROM meta WHERE key='generated_at'").fetchone()[0],
+    }
+    conn.close()
+    if not quiet:
+        print(json.dumps(stats, ensure_ascii=False) if opts.get("json") else
+              f"indexed files={stats['files']} symbols={stats['symbols']} lines={stats['lines']} "
+              f"(+{added} ~{changed} -{removed}) at {stats['generated_at']}")
+    return stats
+
+
+def output(opts, rows, formatter):
+    if opts.get("json"):
+        print(json.dumps(rows, ensure_ascii=False))
+    else:
+        for r in rows:
+            print(formatter(r))
+
+
+def cmd_search(opts):
+    q = " ".join(opts["args"]).strip()
+    if not q:
+        sys.exit("usage: ast-index-rowan search <query>")
+    conn = connect(db_path(opts))
+    like = q.replace("%", "").replace("_", "")
+    rows = conn.execute(
+        """SELECT f.path, s.line, s.kind, s.name, s.fqn, s.parent
+           FROM symbols s JOIN files f ON f.id = s.file_id
+           WHERE s.name LIKE ? OR s.fqn LIKE ?
+           ORDER BY CASE WHEN lower(s.name)=lower(?) THEN 0
+                         WHEN lower(s.name) LIKE lower(?) THEN 1 ELSE 2 END,
+                    s.name, f.path, s.line
+           LIMIT 120""",
+        (f"%{like}%", f"%{like}%", q, f"{like}%"),
+    ).fetchall()
+    files = conn.execute(
+        "SELECT path FROM files WHERE path LIKE ? AND lang != 'md' ORDER BY path LIMIT 30",
+        (f"%{like}%",),
+    ).fetchall()
+    if opts.get("json"):
+        out = [dict(path=p, line=ln, kind=k, name=n, fqn=fqn, parent=par) for p, ln, k, n, fqn, par in rows]
+        out += [dict(path=p, line=0, kind="file", name=os.path.basename(p), fqn=p, parent=None) for (p,) in files]
+        print(json.dumps(out, ensure_ascii=False))
+    else:
+        for p, ln, k, n, fqn, par in rows:
+            extra = f"  fqn={fqn}" if fqn and fqn != n else ""
+            print(f"{p}:{ln}: {k} {n}{extra}")
+        for (p,) in files:
+            print(f"{p}:0: file {os.path.basename(p)}")
+
+
+def resolve_file(conn, arg):
+    arg = arg.replace("\\", "/").lstrip("./")
+    rows = conn.execute(
+        "SELECT id, path FROM files WHERE path = ? OR path LIKE ? "
+        "ORDER BY length(path) LIMIT 1",
+        (arg, f"%{arg}"),
+    ).fetchall()
+    return rows[0] if rows else None
+
+
+def cmd_outline(opts):
+    if not opts["args"]:
+        sys.exit("usage: ast-index-rowan outline <file>")
+    conn = connect(db_path(opts))
+    row = resolve_file(conn, opts["args"][0])
+    if not row:
+        sys.exit(f"file not found in index: {opts['args'][0]}")
+    fid, path = row
+    rows = conn.execute(
+        "SELECT line, kind, name, fqn FROM symbols WHERE file_id=? ORDER BY line, id", (fid,)
+    ).fetchall()
+    out = [dict(path=path, line=ln, kind=k, name=n, fqn=fqn) for ln, k, n, fqn in rows]
+    output(opts, out, lambda r: f"{r['path']}:{r['line']}: {r['kind']} {r['name']}")
+
+
+def word_refs(conn, q, limit=200):
+    pat = re.compile(r"(?<![\w$])" + re.escape(q) + r"(?![\w$])")
+    rows = conn.execute(
+        """SELECT f.path, l.line_no, l.text, f.lang
+           FROM lines l JOIN files f ON f.id = l.file_id
+           WHERE l.text LIKE ? ORDER BY f.path, l.line_no LIMIT ?""",
+        (f"%{q}%", limit * 5),
+    ).fetchall()
+    res = []
+    for p, ln, text, lang in rows:
+        if pat.search(text):
+            res.append((p, ln, text.strip()[:240], lang))
+            if len(res) >= limit:
+                break
+    return res
+
+
+def cmd_refs(opts, usages=False):
+    if not opts["args"]:
+        sys.exit("usage: ast-index-rowan refs|usages <symbol>")
+    q = opts["args"][0]
+    conn = connect(db_path(opts))
+    defs = conn.execute(
+        """SELECT f.path, s.line FROM symbols s JOIN files f ON f.id=s.file_id
+           WHERE s.name=? OR s.fqn=?""", (q, q)
+    ).fetchall()
+    defset = {(p, ln) for p, ln in defs}
+    rows = word_refs(conn, q.split("::")[-1] if "::" in q else q)
+    if usages:
+        rows = [r for r in rows if (r[0], r[1]) not in defset]
+    out = [dict(path=p, line=ln, text=t, lang=lang) for p, ln, t, lang in rows]
+    output(opts, out, lambda r: f"{r['path']}:{r['line']}: {r['text']}")
+
+
+def cmd_docs(opts):
+    q = " ".join(opts["args"]).strip()
+    if not q:
+        sys.exit("usage: ast-index-rowan docs <query>")
+    conn = connect(db_path(opts))
+    terms = [t for t in re.split(r"\s+", q) if t]
+    where = " AND ".join(["l.text LIKE ?"] * len(terms))
+    params = [f"%{t}%" for t in terms]
+    rows = conn.execute(
+        f"""SELECT f.path, l.line_no, l.text
+            FROM lines l JOIN files f ON f.id=l.file_id
+            WHERE f.lang='md' AND {where}
+            ORDER BY f.path, l.line_no LIMIT 120""",
+        params,
+    ).fetchall()
+    out = [dict(path=p, line=ln, text=t.strip()[:300]) for p, ln, t in rows]
+    output(opts, out, lambda r: f"{r['path']}:{r['line']}: {r['text']}")
+
+
+def cmd_status(opts):
+    conn = connect(db_path(opts))
+    m = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+    stats = {
+        "root": m.get("root"),
+        "db": db_path(opts),
+        "generated_at": m.get("generated_at"),
+        "files": conn.execute("SELECT COUNT(*) FROM files").fetchone()[0],
+        "symbols": conn.execute("SELECT COUNT(*) FROM symbols").fetchone()[0],
+        "lines": conn.execute("SELECT COUNT(*) FROM lines").fetchone()[0],
+        "by_lang": dict(conn.execute("SELECT lang, COUNT(*) FROM files GROUP BY lang").fetchall()),
+        "by_kind": dict(conn.execute("SELECT kind, COUNT(*) FROM symbols GROUP BY kind").fetchall()),
+    }
+    if opts.get("json"):
+        print(json.dumps(stats, ensure_ascii=False))
+    else:
+        print(f"root:         {stats['root']}")
+        print(f"db:           {stats['db']}")
+        print(f"generated_at: {stats['generated_at']}")
+        print(f"files:        {stats['files']} {stats['by_lang']}")
+        print(f"symbols:      {stats['symbols']} {stats['by_kind']}")
+        print(f"lines:        {stats['lines']}")
+
+
+def main():
+    load_env_config()
+    opts = parse_args(sys.argv[1:])
+    cmd = opts["cmd"]
+    if opts.get("help") or cmd in ("help", "usage"):
+        print(__doc__)
+        return
+    if cmd == "build":
+        build(opts)
+    elif cmd == "search":
+        cmd_search(opts)
+    elif cmd == "outline":
+        cmd_outline(opts)
+    elif cmd == "refs":
+        cmd_refs(opts, usages=False)
+    elif cmd == "usages":
+        cmd_refs(opts, usages=True)
+    elif cmd == "docs":
+        cmd_docs(opts)
+    elif cmd == "status":
+        cmd_status(opts)
+    else:
+        sys.exit(f"unknown command: {cmd}\n" + __doc__)
+
+
+if __name__ == "__main__":
+    main()
